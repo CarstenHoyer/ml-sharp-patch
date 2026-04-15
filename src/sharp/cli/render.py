@@ -38,16 +38,27 @@ LOGGER = logging.getLogger(__name__)
 )
 @click.option(
     "--grid",
-    is_flag=True,
-    help="Render a 3x3 lattice of PNG stills (TL..BR) instead of an MP4 trajectory.",
+    type=int,
+    default=0,
+    metavar="N",
+    help=(
+        "If set to an odd integer N>=3, render an NxN lattice of PNG stills instead of "
+        "an MP4. Camera offsets are linearly spaced across the same +/-max_disparity "
+        "range as the default trajectory, so the center cell ((N-1)/2, (N-1)/2) is the "
+        "origin view."
+    ),
 )
 @click.option("-v", "--verbose", is_flag=True, help="Activate debug logs.")
-def render_cli(input_path: Path, output_path: Path, grid: bool, verbose: bool):
+def render_cli(input_path: Path, output_path: Path, grid: int, verbose: bool):
     """Predict Gaussians from input images."""
     logging_utils.configure(logging.DEBUG if verbose else logging.INFO)
 
     if not torch.cuda.is_available():
         LOGGER.error("Rendering a checkpoint requires CUDA.")
+        exit(1)
+
+    if grid and (grid < 3 or grid % 2 == 0):
+        LOGGER.error("--grid must be an odd integer >= 3 (got %d).", grid)
         exit(1)
 
     output_path.mkdir(exist_ok=True, parents=True)
@@ -71,6 +82,7 @@ def render_cli(input_path: Path, output_path: Path, grid: bool, verbose: bool):
                 metadata=metadata,
                 params=params,
                 output_dir=output_path / scene_path.stem,
+                grid_size=grid,
             )
         else:
             render_gaussians(
@@ -138,14 +150,21 @@ def render_gaussians_grid(
     gaussians: Gaussians3D,
     metadata: SceneMetaData,
     output_dir: Path,
+    grid_size: int,
     params: camera.TrajectoryParams | None = None,
 ) -> None:
-    """Render a 3x3 square lattice of views: TL, TC, TR, ML, C (origin), MR, BL, BC, BR.
+    """Render an NxN square lattice of views, N=grid_size (odd).
 
-    Grid cells are named row_col with 0=top/left and 2=bottom/right, so cell 1_1 is
-    the origin. Lateral offsets use the same max disparity as the default mp4
-    trajectory (TrajectoryParams.max_disparity).
+    Camera eye positions are linearly spaced across the same +/-max_disparity
+    range that the default MP4 trajectory uses, so granularity scales with N
+    (e.g. N=3 gives 8 compass directions + origin; N=11 gives fine-grained
+    tilt steps) but the total arc stays within what SHARP can reliably
+    synthesize. Files are named {row}_{col}.png, zero-padded to fit N, with
+    row 0 = top and col 0 = left. Center cell (N//2, N//2) is the origin.
     """
+    if grid_size < 3 or grid_size % 2 == 0:
+        raise ValueError(f"grid_size must be an odd integer >= 3 (got {grid_size}).")
+
     (width, height) = metadata.resolution_px
     f_px = metadata.focal_length_px
 
@@ -176,12 +195,14 @@ def render_gaussians_grid(
     )
     offset_x_m, offset_y_m, _ = offset_xyz_m
 
-    # Row index 0=top, 2=bottom. Camera +y in ml-sharp's trajectories corresponds
-    # to the scene appearing to shift; if top/bottom look swapped, flip the sign
-    # of `sy` below.
-    row_signs = (+1.0, 0.0, -1.0)  # top -> bottom
-    col_signs = (-1.0, 0.0, +1.0)  # left -> right
+    # Linearly space N cells across [-offset, +offset] on each axis.
+    # Row +1 = top (scene appears to shift down); flip sign of row_signs if
+    # top/bottom look inverted on your scene.
+    steps = [i / (grid_size - 1) * 2.0 - 1.0 for i in range(grid_size)]  # -1..+1
+    row_signs = [-s for s in steps]  # row 0 = top
+    col_signs = steps  # col 0 = left
 
+    pad = len(str(grid_size - 1))
     renderer = gsplat.GSplatRenderer(color_space=metadata.color_space)
     output_dir.mkdir(exist_ok=True, parents=True)
 
@@ -200,6 +221,6 @@ def render_gaussians_grid(
                 image_height=camera_info.height,
             )
             color = (rendering_output.color[0].permute(1, 2, 0) * 255.0).to(dtype=torch.uint8)
-            out_path = output_dir / f"{r}_{c}.png"
+            out_path = output_dir / f"{r:0{pad}d}_{c:0{pad}d}.png"
             iio.imwrite(out_path, color.cpu().numpy())
             LOGGER.info("Wrote %s", out_path)
