@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 import click
+import imageio.v2 as iio
 import torch
 import torch.utils.data
 
@@ -35,8 +36,13 @@ LOGGER = logging.getLogger(__name__)
     help="Path to save the rendered videos.",
     required=True,
 )
+@click.option(
+    "--grid",
+    is_flag=True,
+    help="Render a 3x3 lattice of PNG stills (TL..BR) instead of an MP4 trajectory.",
+)
 @click.option("-v", "--verbose", is_flag=True, help="Activate debug logs.")
-def render_cli(input_path: Path, output_path: Path, verbose: bool):
+def render_cli(input_path: Path, output_path: Path, grid: bool, verbose: bool):
     """Predict Gaussians from input images."""
     logging_utils.configure(logging.DEBUG if verbose else logging.INFO)
 
@@ -59,12 +65,20 @@ def render_cli(input_path: Path, output_path: Path, verbose: bool):
     for scene_path in scene_paths:
         LOGGER.info("Rendering %s", scene_path)
         gaussians, metadata = load_ply(scene_path)
-        render_gaussians(
-            gaussians=gaussians,
-            metadata=metadata,
-            params=params,
-            output_path=(output_path / scene_path.stem).with_suffix(".mp4"),
-        )
+        if grid:
+            render_gaussians_grid(
+                gaussians=gaussians,
+                metadata=metadata,
+                params=params,
+                output_dir=output_path / scene_path.stem,
+            )
+        else:
+            render_gaussians(
+                gaussians=gaussians,
+                metadata=metadata,
+                params=params,
+                output_path=(output_path / scene_path.stem).with_suffix(".mp4"),
+            )
 
 
 def render_gaussians(
@@ -118,3 +132,74 @@ def render_gaussians(
         depth = rendering_output.depth[0]
         video_writer.add_frame(color, depth)
     video_writer.close()
+
+
+def render_gaussians_grid(
+    gaussians: Gaussians3D,
+    metadata: SceneMetaData,
+    output_dir: Path,
+    params: camera.TrajectoryParams | None = None,
+) -> None:
+    """Render a 3x3 square lattice of views: TL, TC, TR, ML, C (origin), MR, BL, BC, BR.
+
+    Grid cells are named row_col with 0=top/left and 2=bottom/right, so cell 1_1 is
+    the origin. Lateral offsets use the same max disparity as the default mp4
+    trajectory (TrajectoryParams.max_disparity).
+    """
+    (width, height) = metadata.resolution_px
+    f_px = metadata.focal_length_px
+
+    if params is None:
+        params = camera.TrajectoryParams()
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("Rendering a checkpoint requires CUDA.")
+
+    device = torch.device("cuda")
+
+    intrinsics = torch.tensor(
+        [
+            [f_px, 0, (width - 1) / 2.0, 0],
+            [0, f_px, (height - 1) / 2.0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+        ],
+        device=device,
+        dtype=torch.float32,
+    )
+    camera_model = camera.create_camera_model(
+        gaussians, intrinsics, resolution_px=metadata.resolution_px
+    )
+
+    offset_xyz_m = camera.compute_max_offset(
+        gaussians, params, resolution_px=metadata.resolution_px, f_px=f_px
+    )
+    offset_x_m, offset_y_m, _ = offset_xyz_m
+
+    # Row index 0=top, 2=bottom. Camera +y in ml-sharp's trajectories corresponds
+    # to the scene appearing to shift; if top/bottom look swapped, flip the sign
+    # of `sy` below.
+    row_signs = (+1.0, 0.0, -1.0)  # top -> bottom
+    col_signs = (-1.0, 0.0, +1.0)  # left -> right
+
+    renderer = gsplat.GSplatRenderer(color_space=metadata.color_space)
+    output_dir.mkdir(exist_ok=True, parents=True)
+
+    for r, sy in enumerate(row_signs):
+        for c, sx in enumerate(col_signs):
+            eye_position = torch.tensor(
+                [sx * offset_x_m, sy * offset_y_m, params.distance_m],
+                dtype=torch.float32,
+            )
+            camera_info = camera_model.compute(eye_position)
+            rendering_output = renderer(
+                gaussians.to(device),
+                extrinsics=camera_info.extrinsics[None].to(device),
+                intrinsics=camera_info.intrinsics[None].to(device),
+                image_width=camera_info.width,
+                image_height=camera_info.height,
+            )
+            color = (rendering_output.color[0].permute(1, 2, 0) * 255.0).to(dtype=torch.uint8)
+            out_path = output_dir / f"{r}_{c}.png"
+            iio.imwrite(out_path, color.cpu().numpy())
+            LOGGER.info("Wrote %s", out_path)
